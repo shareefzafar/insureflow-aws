@@ -24,20 +24,25 @@ public class ClaimController {
     private static final Logger log =
             Logger.getLogger(ClaimController.class.getName());
 
-    private final S3Service       s3Service;
-    private final SqsService      sqsService;
-    private final DynamoDbService dynamoDbService;
-    private final SnsService snsService;
-    private final SecretsManagerService secretsService;
+    private final S3Service           s3Service;
+    private final SqsService          sqsService;
+    private final DynamoDbService     dynamoDbService;
+    private final SnsService          snsService;
+    private final CloudWatchService   cloudWatchService;
 
     @PostMapping("/submit")
     public ResponseEntity<?> submitClaim(
             HttpServletRequest request) {
+
+        long startTime = System.currentTimeMillis();
+
         try {
             Part filePart  = request.getPart("file");
             Part claimPart = request.getPart("claimId");
 
             if (filePart == null) {
+                cloudWatchService.recordClaimError(
+                        "MissingFilePart");
                 return ResponseEntity.badRequest()
                         .body("file part is missing");
             }
@@ -50,16 +55,20 @@ public class ClaimController {
 
             byte[] fileBytes   = filePart.getInputStream()
                     .readAllBytes();
-            String fileName    = filePart.getSubmittedFileName();
-            String contentType = filePart.getContentType() != null
+            String fileName    = filePart
+                    .getSubmittedFileName();
+            String contentType = filePart.getContentType()
+                    != null
                     ? filePart.getContentType()
                     : "application/octet-stream";
-            String submittedAt = LocalDateTime.now().format(
-                    DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            String submittedAt = LocalDateTime.now()
+                    .format(DateTimeFormatter
+                            .ISO_LOCAL_DATE_TIME);
 
             // 1. Upload to S3
             String key = s3Service.uploadFile(
-                    claimId, fileName, fileBytes, contentType);
+                    claimId, fileName,
+                    fileBytes, contentType);
 
             // 2. Save to DynamoDB
             ClaimRecord record = ClaimRecord.builder()
@@ -85,13 +94,26 @@ public class ClaimController {
                     .build();
             sqsService.sendClaimEvent(event);
 
-            // 4. Send SNS email notification ← NEW
-            snsService.notifyClaimSubmitted(claimId, fileName, fileBytes.length);
-            log.info("Claim submitted: "+ claimId + " -> " + key);
+            // 4. Send SNS notification
+            snsService.notifyClaimSubmitted(
+                    claimId, fileName, fileBytes.length);
+
+            // 5. Record CloudWatch metrics ← NEW
+            cloudWatchService.recordClaimSubmitted(claimId);
+            cloudWatchService.recordUploadSize(
+                    fileBytes.length);
+            cloudWatchService.recordResponseTime(
+                    System.currentTimeMillis() - startTime);
+
+            log.info("Claim submitted: "
+                    + claimId + " -> " + key);
 
             return ResponseEntity.ok(record);
 
         } catch (Exception e) {
+            // Record error metric
+            cloudWatchService.recordClaimError(
+                    e.getClass().getSimpleName());
             e.printStackTrace();
             return ResponseEntity.status(500)
                     .body("Error: " + e.getMessage());
@@ -146,7 +168,7 @@ public class ClaimController {
         return ResponseEntity.ok(Map.of(
                 "status",  "UP",
                 "service", "InsureFlow Claims API",
-                "phase",   "2 - SQS + DynamoDB"
+                "phase",   "C - CloudWatch + X-Ray"
         ));
     }
 }
